@@ -1,7 +1,8 @@
 import sys
-import ctypes
 import os
 import json
+import ctypes
+from dataclasses import dataclass
 
 from winreg import (
     ConnectRegistry,
@@ -10,7 +11,7 @@ from winreg import (
     QueryValueEx,
 )
 
-from PyQt6.QtWidgets import QApplication, QWidget, QMenu
+from PyQt6.QtWidgets import QApplication, QWidget
 from PyQt6.QtCore import Qt, QTimer, QPoint, QRectF
 from PyQt6.QtGui import (
     QPainter,
@@ -29,12 +30,19 @@ VK_NUMLOCK = 0x90
 VK_SCROLL = 0x91
 
 # ---------------------------------------------------------------------
-# Timer intervals (in milliseconds)
+# Timers (ms)
 # ---------------------------------------------------------------------
 KEY_TIMER_MS = 150
 THEME_TIMER_MS = 5000
 TOP_TIMER_MS = 50
 HIDE_TIMER_MS = 3000
+
+
+@dataclass(frozen=True)
+class Indicator:
+    label: str
+    vk_code: int
+    x: int
 
 
 class StateLockOverlay(QWidget):
@@ -44,6 +52,7 @@ class StateLockOverlay(QWidget):
     """
 
     CONFIG_FILENAME = ".state_lock_settings.json"
+
     DEFAULT_REL_X = 0.759
     DEFAULT_REL_Y = 0.962
 
@@ -53,16 +62,27 @@ class StateLockOverlay(QWidget):
     def __init__(self):
         super().__init__()
 
-        # Path to config file inside user's Documents folder
         self.config_path = os.path.join(
             os.path.expanduser("~"),
             "Documents",
-            self.CONFIG_FILENAME
+            self.CONFIG_FILENAME,
         )
 
-        # -----------------------------------------------------------------
-        # Window configuration
-        # -----------------------------------------------------------------
+        self._setup_window()
+        self._setup_state()
+        self._load_settings()
+        self._setup_visuals()
+        self._setup_screen()
+        self._setup_timers()
+
+        self.last_states = self.get_lock_states() 
+        self.apply_theme()
+
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
+
+    def _setup_window(self):
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -70,52 +90,41 @@ class StateLockOverlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowOpacity(0.9)
-
         self.resize(self.WIDTH, self.HEIGHT)
 
-        # Dragging state
+    def _setup_state(self):
         self.dragging = False
         self.offset_pos = QPoint()
         self.origin_pos = QPoint()
 
-        # Default persisted values
         self.rel_x = self.DEFAULT_REL_X
         self.rel_y = self.DEFAULT_REL_Y
         self.locked = False
-        self.hide_timer_custom = HIDE_TIMER_MS
+        self.hide_timeout_ms = HIDE_TIMER_MS
 
-        # Load saved position and lock state (if available)
-        self.load_settings()
-
-        # -----------------------------------------------------------------
-        # Visual configuration
-        # -----------------------------------------------------------------
+    def _setup_visuals(self):
         self.accent_color = QColor("#0078D7")
         self.bg_color = QColor("#F3F3F3")
         self.text_off = QColor("#999999")
 
-        self.indicators = [
-            {"label": "C", "code": VK_CAPITAL, "x": 10},
-            {"label": "N", "code": VK_NUMLOCK, "x": 50},
-            {"label": "S", "code": VK_SCROLL,  "x": 90},
-        ]
+        self.indicators = (
+            Indicator("C", VK_CAPITAL, 10),
+            Indicator("N", VK_NUMLOCK, 50),
+            Indicator("S", VK_SCROLL, 90),
+        )
 
         self.update_cursor()
 
-        # -----------------------------------------------------------------
-        # Screen handling
-        # -----------------------------------------------------------------
+    def _setup_screen(self):
         self.primary_screen = QApplication.primaryScreen()
         self.primary_screen.geometryChanged.connect(
-            self.on_resolution_change
+            self._on_resolution_change
         )
-        self.update_position_from_relative()
+        self._update_position_from_relative()
 
-        # -----------------------------------------------------------------
-        # Timers
-        # -----------------------------------------------------------------
+    def _setup_timers(self):
         self.key_timer = QTimer(self)
-        self.key_timer.timeout.connect(self.poll_keys_and_maybe_show)
+        self.key_timer.timeout.connect(self._poll_keys)
         self.key_timer.start(KEY_TIMER_MS)
 
         self.theme_timer = QTimer(self)
@@ -128,108 +137,99 @@ class StateLockOverlay(QWidget):
 
         self.hide_timer = QTimer(self)
         self.hide_timer.setSingleShot(True)
-        self.hide_timer.timeout.connect(lambda: self.hide() if self.locked else None)
-        self.hide_timer.start(self.hide_timer_custom)
+        self.hide_timer.timeout.connect(self._auto_hide)
+        if self.locked: self.hide_timer.start(self.hide_timeout_ms)
 
-        self.last_states = self.get_lock_states()
 
-        self.apply_theme()
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
 
-    # -----------------------------------------------------------------
-    # Configuration handling (JSON)
-    # -----------------------------------------------------------------
+    def raise_(self):
+        if self.isVisible():
+            super().raise_() 
+        else:
+            return
 
-    def load_settings(self):
-        """Load relative position and lock state from disk."""
+    def _load_settings(self):
         if not os.path.exists(self.config_path):
             return
 
         try:
             with open(self.config_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                self.rel_x = data.get("rel_x", self.DEFAULT_REL_X)
-                self.rel_y = data.get("rel_y", self.DEFAULT_REL_Y)
-                self.locked = data.get("locked", False)
-                self.hide_timer_custom = data.get("hide_timer_in_ms", HIDE_TIMER_MS)
-        except Exception as e:
-            print(f"Failed to load settings: {e}")
 
-    def save_settings(self):
-        """Persist relative position and lock state to disk."""
+            self.rel_x = data.get("rel_x", self.DEFAULT_REL_X)
+            self.rel_y = data.get("rel_y", self.DEFAULT_REL_Y)
+            self.locked = data.get("locked", False)
+            self.hide_timeout_ms = data.get(
+                "hide_timer_in_ms", HIDE_TIMER_MS
+            )
+        except Exception as exc:
+            print(f"Failed to load settings: {exc}")
+
+    def _save_settings(self):
         data = {
             "rel_x": self.rel_x,
             "rel_y": self.rel_y,
             "locked": self.locked,
-            "hide_timer_in_ms": self.hide_timer_custom,
+            "hide_timer_in_ms": self.hide_timeout_ms,
         }
 
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
                 json.dump(data, f)
-        except Exception as e:
-            print(f"Failed to save settings: {e}")
+        except Exception as exc:
+            print(f"Failed to save settings: {exc}")
 
-    # -----------------------------------------------------------------
-    # Positioning logic
-    # -----------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Positioning
+    # ------------------------------------------------------------------
 
-    def on_resolution_change(self, _geometry):
-        """Recalculate absolute position when screen resolution changes."""
-        self.update_position_from_relative()
+    def _on_resolution_change(self, _):
+        self._update_position_from_relative()
 
-    def update_position_from_relative(self):
-        """Convert relative coordinates into absolute screen position."""
-        screen_geo = self.primary_screen.geometry()
+    def _update_position_from_relative(self):
+        geo = self.primary_screen.geometry()
 
-        target_x = int(screen_geo.width() * self.rel_x)
-        target_y = int(screen_geo.height() * self.rel_y)
-
-        max_x = screen_geo.width() - self.WIDTH
-        max_y = screen_geo.height() - self.HEIGHT
+        x = int(geo.width() * self.rel_x)
+        y = int(geo.height() * self.rel_y)
 
         self.move(
-            max(0, min(target_x, max_x)),
-            max(0, min(target_y, max_y)),
+            max(0, min(x, geo.width() - self.WIDTH)),
+            max(0, min(y, geo.height() - self.HEIGHT)),
         )
 
-    # -----------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Painting
-    # -----------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def paintEvent(self, _event):
+        if not self.isVisible():
+            return
+        
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setFont(QFont("Segoe UI Variable", 10, QFont.Weight.Bold))
 
-        for item in self.indicators:
-            is_active = (
-                self.getStateKeyFromCode(item["code"]) & 1
-            )
+        for indicator in self.indicators:
+            active = self.is_key_active(indicator.vk_code)
 
-            fill_color = self.accent_color if is_active else self.bg_color
-            text_color = QColor("white") if is_active else self.text_off
+            fill = self.accent_color if active else self.bg_color
+            text = QColor("white") if active else self.text_off
 
-            rect = QRectF(item["x"], 8, 28, 24)
+            rect = QRectF(indicator.x, 8, 28, 24)
 
-            painter.setPen(
-                QPen(
-                    fill_color if is_active else self.text_off,
-                    2,
-                )
-            )
-            painter.setBrush(QBrush(fill_color))
+            painter.setPen(QPen(fill if active else self.text_off, 2))
+            painter.setBrush(QBrush(fill))
             painter.drawEllipse(rect)
 
-            painter.setPen(text_color)
-            painter.drawText(
-                rect,
-                Qt.AlignmentFlag.AlignCenter,
-                item["label"],
-            )
+            painter.setPen(text)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, indicator.label)
 
-    # -----------------------------------------------------------------
+    # ------------------------------------------------------------------
     # Mouse events
-    # -----------------------------------------------------------------
+    # ------------------------------------------------------------------
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton and not self.locked:
@@ -239,57 +239,55 @@ class StateLockOverlay(QWidget):
 
         elif event.button() == Qt.MouseButton.MiddleButton:
             self.toggle_lock()
-            if self.locked:
-                self.hide_timer.start(HIDE_TIMER_MS)
 
         elif event.button() == Qt.MouseButton.RightButton:
-            self.save_settings()
+            self._save_settings()
             QApplication.quit()
 
-    def mouseReleaseEvent(self, _event: QMouseEvent):
+    def mouseReleaseEvent(self, _event):
         if not self.dragging:
             return
 
         self.dragging = False
-        screen_geo = self.primary_screen.geometry()
+        geo = self.primary_screen.geometry()
 
-        self.rel_x = self.x() / screen_geo.width()
-        self.rel_y = self.y() / screen_geo.height()
+        self.rel_x = self.x() / geo.width()
+        self.rel_y = self.y() / geo.height()
 
-        self.save_settings()
+        self._save_settings()
 
     def mouseMoveEvent(self, event: QMouseEvent):
         if not self.dragging or self.locked:
             return
 
-        global_pos = event.globalPosition().toPoint()
-        target_pos = global_pos - self.offset_pos
+        target = event.globalPosition().toPoint() - self.offset_pos
 
-        # Axis lock when holding Shift
         if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
-            if abs(target_pos.x() - self.origin_pos.x()) > abs(
-                target_pos.y() - self.origin_pos.y()
+            if abs(target.x() - self.origin_pos.x()) > abs(
+                target.y() - self.origin_pos.y()
             ):
-                target_pos.setY(self.origin_pos.y())
+                target.setY(self.origin_pos.y())
             else:
-                target_pos.setX(self.origin_pos.x())
+                target.setX(self.origin_pos.x())
 
-        screen_geo = self.primary_screen.geometry()
+        geo = self.primary_screen.geometry()
 
-        x = max(0, min(target_pos.x(), screen_geo.width() - self.WIDTH))
-        y = max(0, min(target_pos.y(), screen_geo.height() - self.HEIGHT))
+        self.move(
+            max(0, min(target.x(), geo.width() - self.WIDTH)),
+            max(0, min(target.y(), geo.height() - self.HEIGHT)),
+        )
 
-        self.move(x, y)
-
-    # -----------------------------------------------------------------
-    # Lock handling
-    # -----------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Lock & visibility
+    # ------------------------------------------------------------------
 
     def toggle_lock(self):
-        """Toggle movement lock state."""
         self.locked = not self.locked
         self.update_cursor()
-        self.save_settings()
+        self._save_settings()
+
+        if self.locked:
+            self.hide_timer.start(self.hide_timeout_ms)
 
     def update_cursor(self):
         self.setCursor(
@@ -298,36 +296,60 @@ class StateLockOverlay(QWidget):
             else Qt.CursorShape.SizeAllCursor
         )
 
-    # -----------------------------------------------------------------
-    # Windows theme detection
-    # -----------------------------------------------------------------
+    def _auto_hide(self):
+        if self.locked:
+            self.hide()
+
+    # ------------------------------------------------------------------
+    # Windows integration
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _get_key_state(vk_code: int) -> int:
+        return ctypes.windll.user32.GetKeyState(vk_code)
+
+    def is_key_active(self, vk_code: int) -> bool:
+        return bool(self._get_key_state(vk_code) & 1)
+
+    def get_lock_states(self) -> dict:
+        return {
+            VK_CAPITAL: self.is_key_active(VK_CAPITAL),
+            VK_NUMLOCK: self.is_key_active(VK_NUMLOCK),
+            VK_SCROLL: self.is_key_active(VK_SCROLL),
+        }
+
+    def _poll_keys(self):
+        current = self.get_lock_states()
+
+        if current == self.last_states:
+            return
+
+        self.last_states = current
+
+        if not self.isVisible():
+            self.show()
+
+        self.update()
+        self.raise_()
+        self.hide_timer.start(self.hide_timeout_ms)
+
+    # ------------------------------------------------------------------
+    # Theme
+    # ------------------------------------------------------------------
 
     def get_windows_theme(self):
-        """
-        Detect Windows accent color and dark/light theme.
-        Returns: (is_dark: bool, accent_color: str)
-        """
         try:
-            registry = ConnectRegistry(None, HKEY_CURRENT_USER)
+            reg = ConnectRegistry(None, HKEY_CURRENT_USER)
 
-            key_dwm = OpenKey(
-                registry,
-                r"Software\Microsoft\Windows\DWM"
-            )
-            color_value = QueryValueEx(
-                key_dwm,
-                "ColorizationColor"
-            )[0]
-            accent = f"#{hex(color_value)[4:10]}"
+            dwm = OpenKey(reg, r"Software\Microsoft\Windows\DWM")
+            color = QueryValueEx(dwm, "ColorizationColor")[0]
+            accent = f"#{hex(color)[4:10]}"
 
-            key_theme = OpenKey(
-                registry,
-                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            personalize = OpenKey(
+                reg,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             )
-            is_dark = QueryValueEx(
-                key_theme,
-                "AppsUseLightTheme"
-            )[0] == 0
+            is_dark = QueryValueEx(personalize, "AppsUseLightTheme")[0] == 0
 
             return is_dark, accent if len(accent) == 7 else "#0078D7"
 
@@ -335,7 +357,6 @@ class StateLockOverlay(QWidget):
             return True, "#0078D7"
 
     def apply_theme(self):
-        """Apply current Windows theme colors."""
         is_dark, accent = self.get_windows_theme()
 
         self.accent_color = QColor(accent)
@@ -343,44 +364,10 @@ class StateLockOverlay(QWidget):
         self.text_off = QColor("#666666") if is_dark else QColor("#999999")
 
         self.update()
-        
-    # ---------------------------------------------------------------------
-    # Helpers
-    # ---------------------------------------------------------------------
-    
-    def getStateKeyFromCode(self, code):
-        return ctypes.windll.user32.GetKeyState(code)
-    
-    def get_lock_states(self) -> dict:
-        return {
-            VK_CAPITAL: bool(self.getStateKeyFromCode(VK_CAPITAL) & 1),
-            VK_NUMLOCK: bool(self.getStateKeyFromCode(VK_NUMLOCK) & 1),
-            VK_SCROLL:  bool(self.getStateKeyFromCode(VK_SCROLL) & 1),
-        }
-
-    def poll_keys_and_maybe_show(self):
-        current = self.get_lock_states()
-
-        changed = any(current[k] != self.last_states.get(k) for k in current.keys())
-
-        if changed:
-            self.last_states = current
-
-            self.update()
-
-            if not self.isVisible():
-                self.show()
-            self.raise_()
-            self.activateWindow()
-
-            self.hide_timer.start(HIDE_TIMER_MS)
-        else:
-            self.update()
-            pass
 
 
 # ---------------------------------------------------------------------
-# Application entry point
+# Entry point
 # ---------------------------------------------------------------------
 if __name__ == "__main__":
     app = QApplication(sys.argv)
