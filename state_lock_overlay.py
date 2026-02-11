@@ -10,7 +10,7 @@ from winreg import (
     QueryValueEx,
 )
 
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtWidgets import QApplication, QWidget, QMenu
 from PyQt6.QtCore import Qt, QTimer, QPoint, QRectF
 from PyQt6.QtGui import (
     QPainter,
@@ -34,6 +34,7 @@ VK_SCROLL = 0x91
 KEY_TIMER_MS = 150
 THEME_TIMER_MS = 5000
 TOP_TIMER_MS = 50
+HIDE_TIMER_MS = 3000
 
 
 class StateLockOverlay(QWidget):
@@ -81,6 +82,7 @@ class StateLockOverlay(QWidget):
         self.rel_x = self.DEFAULT_REL_X
         self.rel_y = self.DEFAULT_REL_Y
         self.locked = False
+        self.hide_timer_custom = HIDE_TIMER_MS
 
         # Load saved position and lock state (if available)
         self.load_settings()
@@ -113,7 +115,7 @@ class StateLockOverlay(QWidget):
         # Timers
         # -----------------------------------------------------------------
         self.key_timer = QTimer(self)
-        self.key_timer.timeout.connect(self.update)
+        self.key_timer.timeout.connect(self.poll_keys_and_maybe_show)
         self.key_timer.start(KEY_TIMER_MS)
 
         self.theme_timer = QTimer(self)
@@ -123,6 +125,13 @@ class StateLockOverlay(QWidget):
         self.top_timer = QTimer(self)
         self.top_timer.timeout.connect(self.raise_)
         self.top_timer.start(TOP_TIMER_MS)
+
+        self.hide_timer = QTimer(self)
+        self.hide_timer.setSingleShot(True)
+        self.hide_timer.timeout.connect(lambda: self.hide() if self.locked else None)
+        self.hide_timer.start(self.hide_timer_custom)
+
+        self.last_states = self.get_lock_states()
 
         self.apply_theme()
 
@@ -141,6 +150,7 @@ class StateLockOverlay(QWidget):
                 self.rel_x = data.get("rel_x", self.DEFAULT_REL_X)
                 self.rel_y = data.get("rel_y", self.DEFAULT_REL_Y)
                 self.locked = data.get("locked", False)
+                self.hide_timer_custom = data.get("hide_timer_in_ms", HIDE_TIMER_MS)
         except Exception as e:
             print(f"Failed to load settings: {e}")
 
@@ -150,6 +160,7 @@ class StateLockOverlay(QWidget):
             "rel_x": self.rel_x,
             "rel_y": self.rel_y,
             "locked": self.locked,
+            "hide_timer_in_ms": self.hide_timer_custom,
         }
 
         try:
@@ -192,7 +203,7 @@ class StateLockOverlay(QWidget):
 
         for item in self.indicators:
             is_active = (
-                ctypes.windll.user32.GetKeyState(item["code"]) & 1
+                self.getStateKeyFromCode(item["code"]) & 1
             )
 
             fill_color = self.accent_color if is_active else self.bg_color
@@ -228,6 +239,8 @@ class StateLockOverlay(QWidget):
 
         elif event.button() == Qt.MouseButton.MiddleButton:
             self.toggle_lock()
+            if self.locked:
+                self.hide_timer.start(HIDE_TIMER_MS)
 
         elif event.button() == Qt.MouseButton.RightButton:
             self.save_settings()
@@ -330,6 +343,40 @@ class StateLockOverlay(QWidget):
         self.text_off = QColor("#666666") if is_dark else QColor("#999999")
 
         self.update()
+        
+    # ---------------------------------------------------------------------
+    # Helpers
+    # ---------------------------------------------------------------------
+    
+    def getStateKeyFromCode(self, code):
+        return ctypes.windll.user32.GetKeyState(code)
+    
+    def get_lock_states(self) -> dict:
+        return {
+            VK_CAPITAL: bool(self.getStateKeyFromCode(VK_CAPITAL) & 1),
+            VK_NUMLOCK: bool(self.getStateKeyFromCode(VK_NUMLOCK) & 1),
+            VK_SCROLL:  bool(self.getStateKeyFromCode(VK_SCROLL) & 1),
+        }
+
+    def poll_keys_and_maybe_show(self):
+        current = self.get_lock_states()
+
+        changed = any(current[k] != self.last_states.get(k) for k in current.keys())
+
+        if changed:
+            self.last_states = current
+
+            self.update()
+
+            if not self.isVisible():
+                self.show()
+            self.raise_()
+            self.activateWindow()
+
+            self.hide_timer.start(HIDE_TIMER_MS)
+        else:
+            self.update()
+            pass
 
 
 # ---------------------------------------------------------------------
